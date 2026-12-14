@@ -6,6 +6,7 @@ import {
   Badge,
   Button,
   Group,
+  SegmentedControl,
   Stack,
   Table,
   Text,
@@ -38,8 +39,14 @@ type Change =
       unit: string;
       oldCustomer: string;
       newCustomer: string;
-      oldDisposition: "cleared" | "orphaned";
+      // Old customer's name still appears elsewhere in the rent roll
+      oldStillRented: boolean;
+      // What we actually did: true = kept vehicle info and updated the name
+      renamed: boolean;
     };
+
+// Operator's per-unit answer to "is this swap just a name change?"
+type RenameDecisions = Record<string, boolean>;
 
 type ReconcileResult = {
   headers: string[];
@@ -74,6 +81,7 @@ function reconcile(
   systemRows: Record<string, unknown>[],
   vehicleHeaders: string[],
   vehicleRows: Row[],
+  renameDecisions: RenameDecisions,
 ): ReconcileResult {
   const colIdx = new Map<string, number>();
   vehicleHeaders.forEach((h, i) => colIdx.set(h, i));
@@ -183,24 +191,27 @@ function reconcile(
       continue;
     }
 
+    // Name on the unit changed. Either a new customer moved in, or the same
+    // customer's name changed (Bob → Robert). The operator decides; we default
+    // to a name change since that's the more common case.
+    const renamed = renameDecisions[unit] ?? true;
+    const oldStillRented = systemCustomers.has(normalize(vName));
     const updated = [...row];
-    clearVehicleData(updated);
+    if (!renamed) {
+      clearVehicleData(updated);
+      // Old customer may have moved spaces: keep their info at the bottom.
+      // If they're gone from the rent roll entirely, discard it.
+      if (oldStillRented) orphans.push(makeOrphan(row));
+    }
     updated[nameIdx] = sysCustomer;
     inPlace.push(updated);
-
-    let oldDisposition: "cleared" | "orphaned";
-    if (systemCustomers.has(normalize(vName))) {
-      orphans.push(makeOrphan(row));
-      oldDisposition = "orphaned";
-    } else {
-      oldDisposition = "cleared";
-    }
     changes.push({
       kind: "swapped",
       unit,
       oldCustomer: vName,
       newCustomer: sysCustomer,
-      oldDisposition,
+      oldStillRented,
+      renamed,
     });
   }
 
@@ -265,22 +276,40 @@ function downloadXlsx(headers: string[], rows: Row[]) {
   XLSX.writeFile(book, "vehicle-sheet-reconciled.xlsx");
 }
 
-const KIND_LABEL: Record<Change["kind"], string> = {
+// A swap the operator marked as a name change shows as "renamed"
+type DisplayKind = Change["kind"] | "renamed";
+
+function displayKind(change: Change): DisplayKind {
+  return change.kind === "swapped" && change.renamed ? "renamed" : change.kind;
+}
+
+const KIND_LABEL: Record<DisplayKind, string> = {
   cleared: "Cleared",
   orphaned: "Orphaned",
   added: "Added",
   swapped: "Swapped",
+  renamed: "Renamed",
 };
 
-const KIND_COLOR: Record<Change["kind"], string> = {
+const KIND_COLOR: Record<DisplayKind, string> = {
   cleared: "red",
   orphaned: "yellow",
   added: "green",
   swapped: "blue",
+  renamed: "teal",
 };
 
+// Sorted by underlying kind so toggling a swap doesn't make its row jump
 const KIND_ORDER: Change["kind"][] = [
   "swapped",
+  "orphaned",
+  "cleared",
+  "added",
+];
+
+const BADGE_ORDER: DisplayKind[] = [
+  "swapped",
+  "renamed",
   "orphaned",
   "cleared",
   "added",
@@ -295,8 +324,16 @@ function describe(change: Change): string {
     case "added":
       return `Wrote customer name ${change.customer}`;
     case "swapped":
-      return `${change.oldCustomer} → ${change.newCustomer} (old ${change.oldDisposition === "orphaned" ? "orphaned to bottom" : "discarded"})`;
+      return `${change.oldCustomer} → ${change.newCustomer}`;
   }
+}
+
+// Kept short so it fits beside the toggle and flipping it doesn't reflow the row
+function swapOutcome(change: Extract<Change, { kind: "swapped" }>): string {
+  if (change.renamed) return "Vehicle info kept";
+  return change.oldStillRented
+    ? "Old info moved to bottom (still renting)"
+    : "Old info cleared (no longer renting)";
 }
 
 export default function UnitReconciler() {
@@ -310,11 +347,13 @@ export default function UnitReconciler() {
     rows: Row[];
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [renameDecisions, setRenameDecisions] = useState<RenameDecisions>({});
 
   async function handleSystemDrop(files: File[]) {
     const file = files[0];
     if (!file) return;
     setError(null);
+    setRenameDecisions({});
     setSystemFile(file);
     setSystemRows(null);
     try {
@@ -328,6 +367,7 @@ export default function UnitReconciler() {
     const file = files[0];
     if (!file) return;
     setError(null);
+    setRenameDecisions({});
     setVehicleFile(file);
     setVehicleData(null);
     try {
@@ -347,7 +387,12 @@ export default function UnitReconciler() {
       return { result: null, reconcileError: null };
     try {
       return {
-        result: reconcile(systemRows, vehicleData.headers, vehicleData.rows),
+        result: reconcile(
+          systemRows,
+          vehicleData.headers,
+          vehicleData.rows,
+          renameDecisions,
+        ),
         reconcileError: null,
       };
     } catch (e) {
@@ -356,7 +401,7 @@ export default function UnitReconciler() {
         reconcileError: e instanceof Error ? e.message : "Failed to reconcile.",
       };
     }
-  }, [systemRows, vehicleData]);
+  }, [systemRows, vehicleData, renameDecisions]);
 
   const displayError = error ?? reconcileError;
 
@@ -370,15 +415,20 @@ export default function UnitReconciler() {
   }, [result]);
 
   const counts = useMemo(() => {
-    const c: Record<Change["kind"], number> = {
+    const c: Record<DisplayKind, number> = {
       cleared: 0,
       orphaned: 0,
       added: 0,
       swapped: 0,
+      renamed: 0,
     };
-    if (result) for (const ch of result.changes) c[ch.kind] += 1;
+    if (result) for (const ch of result.changes) c[displayKind(ch)] += 1;
     return c;
   }, [result]);
+
+  const reviewCount = result
+    ? result.changes.filter((ch) => ch.kind === "swapped").length
+    : 0;
 
   return (
     <Stack gap="md">
@@ -433,7 +483,7 @@ export default function UnitReconciler() {
           <Group justify="space-between" align="center">
             <Group gap="xs">
               <Text fw={500}>{result.changes.length} changes</Text>
-              {(["swapped", "orphaned", "cleared", "added"] as const).map(
+              {BADGE_ORDER.map(
                 (k) =>
                   counts[k] > 0 && (
                     <Badge key={k} color={KIND_COLOR[k]} variant="light">
@@ -456,16 +506,28 @@ export default function UnitReconciler() {
               : "No double-letter spaces in this rent roll — treating every room number as a space."}
           </Text>
 
+          {reviewCount > 0 && (
+            <Alert color="blue" title="Confirm each swapped unit">
+              When the name on a unit changes, it's either a new customer or the
+              same customer under a different name (Bob → Robert). Every swap
+              starts as "Same customer" (vehicle info kept); switch it to "New
+              customer" if someone else moved in. For a new customer, the old
+              vehicle info is moved to the bottom if that customer is still in
+              the rent roll, otherwise it's cleared.
+            </Alert>
+          )}
+
           {result.changes.length === 0 ? (
             <Alert color="green" title="No changes">
               The lot inventory already matches the rent roll.
             </Alert>
           ) : (
-            <Table striped withTableBorder>
+            // Fixed layout so toggling a swap doesn't resize the columns
+            <Table striped withTableBorder layout="fixed">
               <Table.Thead>
                 <Table.Tr>
-                  <Table.Th>Type</Table.Th>
-                  <Table.Th>Unit</Table.Th>
+                  <Table.Th w={110}>Type</Table.Th>
+                  <Table.Th w={90}>Unit</Table.Th>
                   <Table.Th>Detail</Table.Th>
                 </Table.Tr>
               </Table.Thead>
@@ -473,12 +535,43 @@ export default function UnitReconciler() {
                 {sortedChanges.map((ch, i) => (
                   <Table.Tr key={`${ch.kind}-${ch.unit}-${i}`}>
                     <Table.Td>
-                      <Badge color={KIND_COLOR[ch.kind]} variant="light">
-                        {KIND_LABEL[ch.kind]}
+                      <Badge
+                        color={KIND_COLOR[displayKind(ch)]}
+                        variant="light"
+                      >
+                        {KIND_LABEL[displayKind(ch)]}
                       </Badge>
                     </Table.Td>
                     <Table.Td>{ch.unit || "—"}</Table.Td>
-                    <Table.Td>{describe(ch)}</Table.Td>
+                    <Table.Td>
+                      {ch.kind === "swapped" ? (
+                        <Stack gap={6}>
+                          <Text size="sm">{describe(ch)}</Text>
+                          <Group gap="sm" wrap="nowrap">
+                            <SegmentedControl
+                              size="xs"
+                              style={{ flexShrink: 0 }}
+                              value={ch.renamed ? "same" : "new"}
+                              onChange={(v) =>
+                                setRenameDecisions((d) => ({
+                                  ...d,
+                                  [ch.unit]: v === "same",
+                                }))
+                              }
+                              data={[
+                                { value: "same", label: "Same customer" },
+                                { value: "new", label: "New customer" },
+                              ]}
+                            />
+                            <Text size="xs" c="dimmed" truncate="end">
+                              {swapOutcome(ch)}
+                            </Text>
+                          </Group>
+                        </Stack>
+                      ) : (
+                        describe(ch)
+                      )}
+                    </Table.Td>
                   </Table.Tr>
                 ))}
               </Table.Tbody>
